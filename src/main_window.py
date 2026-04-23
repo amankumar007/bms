@@ -447,9 +447,8 @@ class MainWindow(QMainWindow):
         
         # Clear data for slaves that are no longer configured
         if num_slaves < old_bms_slaves:
-            from src.protocol.modbus_rtu import ModbusRTU
             for slave_num in range(num_slaves + 1, old_bms_slaves + 1):
-                slave_id = ModbusRTU.get_slave_device_id(slave_num)
+                slave_id = BMSConnection.get_slave_device_id(slave_num)
                 if slave_id in self.bms_connection.slave_data:
                     del self.bms_connection.slave_data[slave_id]
         
