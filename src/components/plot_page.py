@@ -432,13 +432,15 @@ class PlotPage(QWidget):
                 del self._page_loaded[widget_key]
     
     def update_slave_count(self, num_slaves: int):
-        """Update slave tabs based on the configured number of slaves"""
+        """Update slave tabs based on the configured number of slaves.
+
+        num_slaves == 0 (CAN v1.2 default): do not auto-remove tabs; new slaves
+        are added when they appear in ``slave_data``.
+        """
         self.configured_slave_count = num_slaves
-        
-        # Expected slave IDs: 2, 3, 4, ... (num_slaves + 1)
+        if num_slaves <= 0:
+            return
         expected_slaves = set(range(2, num_slaves + 2))
-        
-        # Remove slaves that are no longer needed
         slaves_to_remove = self.known_slaves - expected_slaves
         for slave_id in list(slaves_to_remove):
             self._remove_slave_tab(slave_id)
@@ -728,12 +730,14 @@ class PlotPage(QWidget):
         
         slave_data = data.get('slave_data', {})
         
-        # Track new slaves and create tabs (only if within configured limit)
-        # Slave IDs: 2 = Slave 1, 3 = Slave 2, etc.
-        max_allowed_slave_id = self.configured_slave_count + 1  # e.g., 2 slaves means IDs 2 and 3
+        # Slave IDs: 2 = first slave BMS, …  When configured_slave_count > 0, cap tabs;
+        # when 0 (CAN v1.2), accept any slave id up to MAX_SLAVES+1.
+        if self.configured_slave_count > 0:
+            max_allowed_slave_id = self.configured_slave_count + 1
+        else:
+            max_allowed_slave_id = self.MAX_SLAVES + 1
         
         for slave_id in slave_data.keys():
-            # Only add slave tab if within configured limit
             if slave_id <= max_allowed_slave_id and slave_id not in self.known_slaves:
                 self.known_slaves.add(slave_id)
                 self._add_slave_tab(slave_id)

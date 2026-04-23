@@ -185,10 +185,17 @@ class MasterPage(QWidget):
         config_layout.setSpacing(5)
         config_layout.setContentsMargins(10, 10, 10, 10)
         
-        config_layout.addWidget(QLabel("Number of Slaves:"), 0, 0)
+        slave_label = QLabel("Slaves (CAN v1.2):")
+        slave_label.setToolTip(
+            "The v1.2 PC link is one BMS per serial connection. "
+            "There is no separate slave-count field on the bus; use BMS address in §3.2.9 if needed."
+        )
+        config_layout.addWidget(slave_label, 0, 0)
         self.num_slaves_spin = QSpinBox()
         self.num_slaves_spin.setRange(0, self.MAX_SLAVES)
         self.num_slaves_spin.setValue(0)
+        self.num_slaves_spin.setEnabled(False)
+        self.num_slaves_spin.setToolTip("Not used for CAN v1.2 (single BMS on this link).")
         self.num_slaves_spin.valueChanged.connect(self.on_num_slaves_changed)
         config_layout.addWidget(self.num_slaves_spin, 0, 1)
         
@@ -505,8 +512,15 @@ class MasterPage(QWidget):
                 label.setText("-- °C")
                 label.setStyleSheet("font-size: 14px; font-weight: bold; color: white;")
         
-        # Update slave tabs
+        # Update slave tabs (create any tab for ids present in data — no bus slave-count in v1.2)
         slave_data = data.get('slave_data', {})
+        for slave_id in sorted(slave_data.keys()):
+            if slave_id > 1 and slave_id not in self.slave_tabs:
+                slave_name = f"Slave BMS (0x{slave_id:02X})"
+                tab = self._create_bms_tab(slave_name, is_master=False)
+                idx = self.bms_tabs.addTab(tab, slave_name)
+                self.slave_tabs[slave_id] = tab
+                self.slave_tab_indices[slave_id] = idx
         for slave_id, tab in self.slave_tabs.items():
             if slave_id in slave_data:
                 slave_info = slave_data[slave_id]

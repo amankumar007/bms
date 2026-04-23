@@ -5,7 +5,7 @@ Balancing Page Component - Cell balancing control
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGroupBox, QLabel,
     QPushButton, QRadioButton, QButtonGroup, QGridLayout, QFrame,
-    QComboBox, QScrollArea, QSizePolicy, QSpinBox, QCheckBox
+    QComboBox, QScrollArea, QSizePolicy, QSpinBox, QCheckBox, QDoubleSpinBox,
 )
 from PyQt6.QtCore import Qt, pyqtSignal, QTimer
 from PyQt6.QtGui import QFont, QColor, QPalette, QPainter, QPen, QBrush
@@ -157,7 +157,7 @@ class BalancingPage(QWidget):
     
     # Signals
     balancing_changed = pyqtSignal(int, bool)  # device_id, enable
-    balancing_sequence_changed = pyqtSignal(int, int)  # device_id, sequence
+    balancing_can_params_apply = pyqtSignal(int, int, int)  # device_id, start_v_x100, threshold_mv
     request_balancing_status = pyqtSignal()
 
     BALANCING_MODE_ODD = 1
@@ -249,7 +249,12 @@ class BalancingPage(QWidget):
         mode_layout.addWidget(custom_radio)
         
         self.mode_button_group.idClicked.connect(self._on_mode_changed)
-        
+        mode_na = QLabel("(Not used — v1.2 uses CID 0x1A2 + live bitmap 0x196)")
+        mode_na.setStyleSheet("color: rgb(130, 130, 130); font-size: 9px;")
+        mode_na.setWordWrap(True)
+        mode_layout.addWidget(mode_na)
+        mode_group.setEnabled(False)
+
         top_row.addWidget(mode_group)
         
         # Cell selection checkboxes (2 rows x 8 columns)
@@ -270,15 +275,39 @@ class BalancingPage(QWidget):
             cell_grid.addWidget(cb, row, col)
         
         self._update_checkboxes_for_mode(self.BALANCING_MODE_ODD)
-        
+        cell_group.setEnabled(False)
+
         top_row.addWidget(cell_group)
         
         # Control buttons + status
         control_group = QGroupBox("Control")
-        control_group.setMaximumHeight(160)
+        control_group.setMinimumWidth(280)
         control_layout = QVBoxLayout(control_group)
         control_layout.setSpacing(6)
         control_layout.setContentsMargins(10, 10, 10, 10)
+
+        can_lbl = QLabel("§3.2.8 Balance start V & threshold (CID 0x1A2); Enable toggles manual ON/OFF.")
+        can_lbl.setWordWrap(True)
+        can_lbl.setStyleSheet("color: rgb(160, 190, 160); font-size: 10px;")
+        control_layout.addWidget(can_lbl)
+
+        row_sv = QHBoxLayout()
+        row_sv.addWidget(QLabel("Start voltage (V):"))
+        self.balance_start_v_spin = QDoubleSpinBox()
+        self.balance_start_v_spin.setRange(2.50, 5.00)
+        self.balance_start_v_spin.setDecimals(2)
+        self.balance_start_v_spin.setSingleStep(0.01)
+        self.balance_start_v_spin.setValue(4.01)
+        row_sv.addWidget(self.balance_start_v_spin)
+        control_layout.addLayout(row_sv)
+
+        row_th = QHBoxLayout()
+        row_th.addWidget(QLabel("Threshold (mV):"))
+        self.balance_threshold_spin = QSpinBox()
+        self.balance_threshold_spin.setRange(1, 500)
+        self.balance_threshold_spin.setValue(10)
+        row_th.addWidget(self.balance_threshold_spin)
+        control_layout.addLayout(row_th)
         
         self.apply_btn = QPushButton("Apply Config")
         self.apply_btn.setMinimumHeight(30)
@@ -610,37 +639,22 @@ class BalancingPage(QWidget):
         
         self.device_combo.blockSignals(False)
 
+    def ensure_device_in_combo(self, device_id: int):
+        """Add a BMS address to the device list when it appears in live data (CAN)."""
+        if device_id <= 1:
+            return
+        if self.device_combo.findData(device_id) >= 0:
+            return
+        self.device_combo.addItem(f"BMS addr 0x{device_id:02X}", device_id)
+
     # ── Apply / Enable / Disable ─────────────────────────────────────
 
     def apply_balancing_config(self):
-        """Validate cell selection and send the configuration sequence.
-
-        This only sets the balancing *pattern* on the BMS – it does NOT
-        enable balancing.  Use the Enable/Disable toggle for that.
-        """
-        adjacent = self._find_adjacent_selected()
-        if adjacent:
-            pairs_str = ", ".join(f"C{a}–C{b}" for a, b in adjacent)
-            StyledMessageBox.warning(
-                self,
-                "Invalid Cell Selection",
-                f"Continuous (adjacent) cells are selected:\n{pairs_str}\n\n"
-                "No two adjacent cells may be selected for balancing.\n"
-                "Please deselect one cell from each adjacent pair.",
-            )
-            return
-
-        sequence = self._get_selected_sequence()
-        if sequence == 0:
-            StyledMessageBox.warning(
-                self,
-                "No Cells Selected",
-                "Please select at least one cell before applying.",
-            )
-            return
-
+        """CAN v1.2 §3.2.8: send balance start voltage, threshold, manual enable OFF (0x00)."""
+        start_x100 = int(round(self.balance_start_v_spin.value() * 100.0))
+        threshold_mv = int(self.balance_threshold_spin.value())
         self._save_current_device_state()
-        self.balancing_sequence_changed.emit(self.current_device_id, sequence)
+        self.balancing_can_params_apply.emit(self.current_device_id, start_x100, threshold_mv)
 
     def notify_config_result(
         self, success: bool, sequence: int = 0, readback: int | None = None
@@ -683,6 +697,23 @@ class BalancingPage(QWidget):
             )
             self.config_status_label.setStyleSheet(
                 "color: rgb(80, 255, 80); font-size: 10px; font-weight: bold; padding: 2px;"
+            )
+
+    def notify_balance_params_result(self, success: bool, detail: str = ""):
+        """After §3.2.8 apply (0x1A2 with enable byte 0x00)."""
+        if success:
+            self.config_status_label.setText(
+                "Config: start V + threshold sent (0x1A2, manual OFF). Use Enable Balancing."
+            )
+            self.config_status_label.setStyleSheet(
+                "color: rgb(80, 255, 80); font-size: 10px; font-weight: bold; padding: 2px;"
+            )
+            self.update_configured_cells(0)
+        else:
+            msg = detail or "No ACK from BMS."
+            self.config_status_label.setText(f"Config: FAILED — {msg}")
+            self.config_status_label.setStyleSheet(
+                "color: rgb(255, 80, 80); font-size: 10px; font-weight: bold; padding: 2px;"
             )
 
     def toggle_balancing(self):

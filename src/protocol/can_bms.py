@@ -1,6 +1,7 @@
 """
-BMS CAN protocol (PC utility) per EMIANT spec: 10 bytes per message —
-2-byte CAN ID (big-endian) + 8 data bytes.
+BMS CAN protocol (PC utility) per v1.2 spec: serial link uses a 20-byte wrapper
+around each CAN frame (header, LE CAN ID, 8 data bytes, checksum). Legacy
+10-byte (BE CAN ID + 8 data) and SLCAN text lines remain supported for RX only.
 """
 
 from __future__ import annotations
@@ -29,22 +30,67 @@ CID_TEMP_PROT = 0x1A1
 CID_BALANCE_PARAMS = 0x1A2
 CID_SYSTEM_CONFIG = 0x1A3
 CID_UTILITY_CTRL = 0x1A4
+CID_SAVE_CONFIG = 0x1A5
 
 ACK_BYTE = 0xAA
-FRAME_SIZE = 10
+WIRE_FRAME_SIZE = 20
+LEGACY_FRAME_SIZE = 10
+
+# Fixed header bytes (v1.2 §3)
+_WIRE_HDR_TYPE = bytes([0x01, 0x01, 0x01])
 
 
-def pack_frame(can_id: int, data: bytes) -> bytes:
-    """Build a 10-byte frame: CAN ID (BE) + 8 data bytes (padded)."""
+def wire_checksum_bytes_2_to_18(frame: bytes) -> int:
+    return sum(frame[2:19]) & 0xFF
+
+
+def pack_wire_frame(can_id: int, data: bytes) -> bytes:
+    """Build the 20-byte serial frame (PC → BMS or wrapped CAN)."""
     if len(data) > 8:
         raise ValueError("CAN data must be at most 8 bytes")
     padded = (data + bytes(8 - len(data)))[:8]
-    return struct.pack(">H", can_id & 0xFFFF) + padded
+    frame = bytearray(WIRE_FRAME_SIZE)
+    frame[0] = 0xAA
+    frame[1] = 0x55
+    frame[2:5] = _WIRE_HDR_TYPE
+    cid = can_id & 0xFFFF
+    frame[5] = cid & 0xFF
+    frame[6] = (cid >> 8) & 0xFF
+    frame[7] = 0x00
+    frame[8] = 0x00
+    frame[9] = 8
+    frame[10:18] = padded
+    frame[18] = 0x00
+    frame[19] = wire_checksum_bytes_2_to_18(frame)
+    return bytes(frame)
 
 
-def unpack_frame(frame: bytes) -> Optional[Tuple[int, bytes]]:
-    """Parse a 10-byte frame; returns (can_id, data8) or None."""
-    if len(frame) != FRAME_SIZE:
+def unpack_wire_frame(frame: bytes) -> Optional[Tuple[int, bytes]]:
+    """Validate and parse a 20-byte wire frame; returns (can_id, 8 data bytes)."""
+    if len(frame) != WIRE_FRAME_SIZE:
+        return None
+    if frame[0] != 0xAA or frame[1] != 0x55:
+        return None
+    if bytes(frame[2:5]) != _WIRE_HDR_TYPE:
+        return None
+    if wire_checksum_bytes_2_to_18(frame) != frame[19]:
+        return None
+    can_id = frame[5] | (frame[6] << 8)
+    dlc = frame[9]
+    if dlc > 8:
+        return None
+    # Always use the 8-byte CAN field at 10–17 once checksum/header are valid.
+    return can_id, bytes(frame[10:18])
+
+
+def pack_frame(can_id: int, data: bytes) -> bytes:
+    """TX: always v1.2 20-byte wire frame."""
+    return pack_wire_frame(can_id, data)
+
+
+def unpack_legacy_frame(frame: bytes) -> Optional[Tuple[int, bytes]]:
+    """Parse legacy 10-byte: CAN ID (BE) + 8 data bytes."""
+    if len(frame) != LEGACY_FRAME_SIZE:
         return None
     can_id = struct.unpack(">H", frame[0:2])[0]
     return can_id, frame[2:10]
@@ -114,14 +160,14 @@ def parse_cell_voltage_block(data: bytes) -> List[float]:
 
 
 def parse_mos_status(data: bytes) -> dict:
-    """CID 0x195."""
-    if len(data) < 5:
+    """CID 0x195 — consecutive fields: charge, discharge, BMS mode, balance (v1.2 + ref. firmware)."""
+    if len(data) < 4:
         return {}
     return {
-        "charge_mos_on": bool(data[0] & 0x01) if len(data) > 0 else False,
-        "discharge_mos_on": bool(data[2] & 0x01) if len(data) > 2 else False,
-        "bms_charge_mode": bool(data[3] & 0x01) if len(data) > 3 else False,
-        "balance_active": bool(data[4] & 0x01) if len(data) > 4 else False,
+        "charge_mos_on": bool(data[0] & 0x01),
+        "discharge_mos_on": bool(data[1] & 0x01),
+        "bms_charge_mode": bool(data[2] & 0x01),
+        "balance_active": bool(data[3] & 0x01),
     }
 
 
@@ -156,23 +202,23 @@ def parse_capacity(data: bytes) -> dict:
 
 
 def parse_ntc_temps(data: bytes) -> List[float]:
-    """CID 0x199 — four NTC values, ×0.1 °C."""
+    """CID 0x199 — four NTC values (int16 BE), ×0.1 °C."""
     out: List[float] = []
     for i in range(4):
         off = i * 2
         if off + 2 > len(data):
             break
-        raw = struct.unpack(">H", data[off : off + 2])[0]
+        raw = struct.unpack(">h", data[off : off + 2])[0]
         out.append(raw * 0.1)
     return out
 
 
 def parse_die_temps(data: bytes) -> List[float]:
-    """CID 0x19A — die temp 1 & 2, ×0.1 °C."""
+    """CID 0x19A — die temp 1 & 2 (int16 BE), ×0.1 °C."""
     if len(data) < 4:
         return [0.0, 0.0]
-    t1 = struct.unpack(">H", data[0:2])[0] * 0.1
-    t2 = struct.unpack(">H", data[2:4])[0] * 0.1
+    t1 = struct.unpack(">h", data[0:2])[0] * 0.1
+    t2 = struct.unpack(">h", data[2:4])[0] * 0.1
     return [t1, t2]
 
 
@@ -180,6 +226,13 @@ def build_utility_control(connect: bool) -> bytes:
     """CID 0x1A4 — 0x01 connect, 0x00 disconnect."""
     payload = bytearray(8)
     payload[0] = 0x01 if connect else 0x00
+    return bytes(payload)
+
+
+def build_save_config(save: bool) -> bytes:
+    """CID 0x1A5 — 0x01 save parameters to BMS, 0x00 no save."""
+    payload = bytearray(8)
+    payload[0] = 0x01 if save else 0x00
     return bytes(payload)
 
 

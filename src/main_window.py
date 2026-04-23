@@ -46,6 +46,7 @@ class MainWindow(QMainWindow):
         self.setup_ui()
         self.setup_status_bar()
         self.setup_connections()
+        self.plot_page.update_slave_count(0)
         
         # Refresh ports on startup
         self.refresh_ports()
@@ -229,8 +230,8 @@ class MainWindow(QMainWindow):
     
     def update_top_status_bar(self):
         """Update the top status bar with current values"""
-        # Update slaves
-        self.slaves_label.setText(f"No. of slaves: {self.num_slaves}")
+        # v1.2: no slave-count on bus; plot/master include any slave_data keys present
+        self.slaves_label.setText("Slaves: — (CAN v1.2: one BMS per link)")
         
         # Update cells
         self.cells_label.setText(f"No. of cells in top BMS: {self.num_cells}")
@@ -258,8 +259,11 @@ class MainWindow(QMainWindow):
         self.master_page.num_cells_changed.connect(self.on_num_cells_changed)
         self.master_page.refresh_ports_requested.connect(self.refresh_ports)
         
-        # BMS connection signals
-        self.bms_connection.data_received.connect(self.on_bms_data_received)
+        # BMS connection signals (queued so UI refresh always runs on the GUI thread)
+        self.bms_connection.data_received.connect(
+            self.on_bms_data_received,
+            Qt.ConnectionType.QueuedConnection,
+        )
         self.bms_connection.connection_status_changed.connect(self.on_connection_status_changed)
         self.bms_connection.connection_error.connect(self.on_connection_error)
         
@@ -278,7 +282,7 @@ class MainWindow(QMainWindow):
         
         # Balancing page connections
         self.balancing_page.balancing_changed.connect(self.on_balancing_changed)
-        self.balancing_page.balancing_sequence_changed.connect(self.on_balancing_sequence_changed)
+        self.balancing_page.balancing_can_params_apply.connect(self.on_balancing_can_params_apply)
         self.balancing_page.request_balancing_status.connect(self.update_balancing_states)
         
         # Debug page connections
@@ -494,6 +498,9 @@ class MainWindow(QMainWindow):
         
         # Update master page
         self.master_page.update_data(data)
+        for sid in data.get("slave_data", {}):
+            if sid > 1:
+                self.balancing_page.ensure_device_in_combo(sid)
         
         # Update plot page
         self.plot_page.add_data_point(data)
@@ -578,43 +585,33 @@ class MainWindow(QMainWindow):
             else:
                 StyledMessageBox.warning(self, "Balancing Error", "Failed to set balancing state")
     
-    def on_balancing_sequence_changed(self, device_id: int, sequence: int):
-        """Handle balancing sequence change (config only – does NOT enable balancing)
-
-        Protocol flow:
-          1. If balancing is currently ON, disable it first (§3.8.1)
-          2. Write new sequence to address 0x09 (§3.8.3)
-          3. Read-back from address 0x09 (§3.8.4) to confirm what BMS stored
-          4. Leave balancing disabled – user must press Enable to start
-        """
+    def on_balancing_can_params_apply(self, device_id: int, start_x100: int, threshold_mv: int):
+        """CAN v1.2 §3.2.8 CID 0x1A2: start voltage, threshold, manual enable OFF."""
         if not self.bms_connection.is_connected:
-            self.balancing_page.notify_config_result(False, sequence)
-            StyledMessageBox.warning(self, "Not Connected", "Please connect to BMS first")
+            self.balancing_page.notify_balance_params_result(False, "Not connected.")
+            StyledMessageBox.warning(self, "Not Connected", "Please connect to the BMS first.")
             return
 
-        # If balancing is currently ON, disable first so BMS accepts the new sequence
         was_enabled = self.balancing_page.balancing_enabled
         if was_enabled:
             self.bms_connection.set_balancing(device_id, False)
             self.balancing_page.update_balancing_enabled(False)
 
-        success = self.bms_connection.set_balancing_sequence(device_id, sequence)
-        if success:
-            readback = self.bms_connection.read_balancing_state(device_id)
-            self.balancing_page.notify_config_result(True, sequence, readback)
-
-            msg = (
-                f"Balancing config applied for device {device_id} "
-                f"(sent: 0x{sequence:04X}, BMS: 0x{readback:04X})"
-                if readback is not None
-                else f"Balancing config sent for device {device_id} (0x{sequence:04X})"
+        self.bms_connection.set_balance_thresholds(start_x100, threshold_mv)
+        ok = self.bms_connection.apply_balance_params_only(device_id)
+        if ok:
+            self.balancing_page.notify_balance_params_result(True)
+            self.status_bar.showMessage(
+                "Balance parameters sent (CID 0x1A2, manual OFF). Use Enable Balancing if needed."
             )
-            if was_enabled:
-                msg += " — balancing was stopped, press Enable to restart"
-            self.status_bar.showMessage(msg)
         else:
-            self.balancing_page.notify_config_result(False, sequence)
-            StyledMessageBox.warning(self, "Balancing Error", "Failed to set balancing sequence")
+            self.balancing_page.notify_balance_params_result(False, "No ACK on 0x1A2.")
+            StyledMessageBox.warning(
+                self,
+                "Balancing",
+                "Could not apply balance parameters — no ACK from the BMS.\n"
+                "Wait for the device and try again.",
+            )
     
     def on_debug_command_sent(self, command_bytes: bytes):
         """Handle debug command sent"""

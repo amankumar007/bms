@@ -1,7 +1,8 @@
 """
-BMS connection: CAN-based protocol over serial (10-byte frames or SLCAN lines).
+BMS connection: v1.2 CAN over serial — 20-byte wire frames (0xAA 0x55 … checksum).
 
-Transport: 2-byte CAN ID (big-endian) + 8 data bytes per §3 of the BMS CAN spec.
+RX also accepts Lawicel SLCAN lines and legacy 10-byte BE CAN+data for adapters
+that do not wrap traffic.
 """
 
 from __future__ import annotations
@@ -28,6 +29,7 @@ class BMSConnection(QObject):
     # Slave device IDs for UI compatibility (Modbus-era): Master=1, Slave1=2, ...
     DEVICE_MASTER = 1
     MAX_SLAVES = 35
+    CONFIG_ACK_WAIT_S = 1.65  # Allow Arduino loop delay(1000) before ACK is processed
 
     @staticmethod
     def get_slave_device_id(slave_number: int) -> int:
@@ -57,7 +59,6 @@ class BMSConnection(QObject):
         self.slave_data: Dict[int, Dict] = {}
 
         self._rx_buffer = bytearray()
-        self._slcan_mode: Optional[bool] = None
 
         self._soc = 0
         self._soh = 0
@@ -74,7 +75,13 @@ class BMSConnection(QObject):
         self._ack_wait_id: Optional[int] = None
         self._pending_ack: Optional[int] = None
 
-        self.update_timer = QTimer()
+        # Opening /dev/ttyACM0 (etc.) resets many Arduino boards; the first utility-connect
+        # must be sent after setup() runs or the BMS never enables streaming.
+        self.post_open_boot_delay_s = 2.2
+        self.utility_connect_retries = 5
+        self.utility_connect_wait_per_try_s = 1.0
+
+        self.update_timer = QTimer(self)
         self.update_timer.timeout.connect(self.update_data)
         self.update_interval = 1000
 
@@ -96,9 +103,27 @@ class BMSConnection(QObject):
             if not self.serial_connection.is_open:
                 raise OSError(f"Failed to open {port}")
 
+            try:
+                self.serial_connection.dtr = False
+            except Exception:
+                pass
+
+            try:
+                self.serial_connection.reset_input_buffer()
+            except Exception:
+                pass
+
             self._rx_buffer.clear()
-            self._slcan_mode = None
             self._reset_rx_state()
+            self._last_any_frame_time = 0.0
+
+            if self.post_open_boot_delay_s > 0:
+                self.logger.log_bms(
+                    "INFO",
+                    f"Waiting {self.post_open_boot_delay_s:.1f}s for device after serial open "
+                    "(Arduino reset / boot)…",
+                )
+                time.sleep(self.post_open_boot_delay_s)
 
             if self._utility_connect():
                 self.is_connected = True
@@ -110,7 +135,11 @@ class BMSConnection(QObject):
 
             self.serial_connection.close()
             self.serial_connection = None
-            self.connection_error.emit(f"No valid CAN traffic on {port}")
+            self.connection_error.emit(
+                f"No response on {port} after utility connect. "
+                f"If using Arduino, keep post_open_boot_delay_s (~2s); "
+                f"check 115200 8N1 and v1.2 20-byte frames."
+            )
             return False
 
         except Exception as e:
@@ -149,19 +178,25 @@ class BMSConnection(QObject):
         if not self.serial_connection or not self.serial_connection.is_open:
             return False
         frame = can_bms.pack_frame(can_bms.CID_UTILITY_CTRL, can_bms.build_utility_control(True))
-        self._write_raw(frame)
-        self.logger.log_bms("INFO", f"TX utility connect: {frame.hex()}")
-        deadline = time.time() + 1.5
-        while time.time() < deadline:
-            self._drain_serial()
-            if self._last_any_frame_time > 0:
-                return True
-            time.sleep(0.02)
+        for attempt in range(self.utility_connect_retries):
+            self._write_raw(frame)
+            self.logger.log_bms(
+                "INFO",
+                f"TX utility connect (attempt {attempt + 1}/{self.utility_connect_retries}): {frame.hex()}",
+            )
+            deadline = time.time() + self.utility_connect_wait_per_try_s
+            while time.time() < deadline:
+                self._drain_serial()
+                if self._last_any_frame_time > 0:
+                    return True
+                time.sleep(0.02)
+            time.sleep(0.05)
         self.logger.log_bms(
-            "WARNING",
-            "No CAN frames received after connect; port is open — check baud / wiring / SLCAN vs binary.",
+            "ERROR",
+            "No v1.2 CAN frames received after utility connect retries — "
+            "BMS may not have seen connect (Arduino boot timing) or baud/framing mismatch.",
         )
-        return True
+        return False
 
     def _utility_disconnect(self):
         if not self.serial_connection or not self.serial_connection.is_open:
@@ -216,6 +251,22 @@ class BMSConnection(QObject):
             self.logger.log_bms("WARNING", "System config: no ACK (cells may still apply on BMS)")
         return ok
 
+    def set_balance_thresholds(self, start_voltage_x100: int, threshold_mv: int) -> None:
+        """Store §3.2.8 fields used for CID 0x1A2 (2.50–5.00 V → ×100, threshold 1–500 mV)."""
+        self._balance_start_x100 = max(250, min(500, int(start_voltage_x100)))
+        self._balance_threshold_mv = max(1, min(500, int(threshold_mv)))
+
+    def apply_balance_params_only(self, device_id: int) -> bool:
+        """§3.2.8: send start voltage, threshold, manual balance OFF (0x00)."""
+        if device_id != self.DEVICE_MASTER:
+            return True
+        payload = can_bms.build_balance_params(
+            self._balance_start_x100,
+            self._balance_threshold_mv,
+            0x00,
+        )
+        return self._send_config_expect_ack(can_bms.CID_BALANCE_PARAMS, payload)
+
     def set_balancing(self, device_id: int, enable: bool) -> bool:
         if device_id != self.DEVICE_MASTER:
             return True
@@ -226,16 +277,6 @@ class BMSConnection(QObject):
         )
         ok = self._send_config_expect_ack(can_bms.CID_BALANCE_PARAMS, payload)
         return ok
-
-    def set_balancing_sequence(self, device_id: int, sequence: int) -> bool:
-        if device_id != self.DEVICE_MASTER:
-            return True
-        payload = can_bms.build_balance_params(
-            self._balance_start_x100,
-            self._balance_threshold_mv,
-            0x00,
-        )
-        return self._send_config_expect_ack(can_bms.CID_BALANCE_PARAMS, payload)
 
     def read_balancing_status(self, device_id: int) -> Optional[int]:
         if device_id != self.DEVICE_MASTER:
@@ -261,7 +302,7 @@ class BMSConnection(QObject):
         self._ack_wait_id = can_id
         self._pending_ack = None
         self._write_raw(frame)
-        deadline = time.time() + 0.4
+        deadline = time.time() + self.CONFIG_ACK_WAIT_S
         while time.time() < deadline:
             self._drain_serial()
             if self._pending_ack == can_id:
@@ -328,36 +369,64 @@ class BMSConnection(QObject):
             self.consecutive_failures += 1
             return
 
-        if self._slcan_mode is None and len(self._rx_buffer) > 0:
-            if self._rx_buffer[0] == ord("t"):
-                self._slcan_mode = True
-            elif len(self._rx_buffer) >= 2:
-                cid = struct.unpack(">H", self._rx_buffer[0:2])[0]
-                self._slcan_mode = not (0x0180 <= cid <= 0x01FF)
+        buf = self._rx_buffer
+        safety = 0
+        while safety < 5000:
+            safety += 1
 
-        if self._slcan_mode:
-            while True:
-                idx = self._rx_buffer.find(b"\r")
-                if idx < 0:
+            if buf[0] == 0xAA if len(buf) >= 1 else False:
+                if len(buf) < 2:
                     break
-                line = bytes(self._rx_buffer[:idx])
-                del self._rx_buffer[: idx + 1]
+                if buf[1] != 0x55:
+                    del buf[:1]
+                    continue
+                if len(buf) < 20:
+                    break
+                unpacked = can_bms.unpack_wire_frame(bytes(buf[:20]))
+                if unpacked:
+                    cid, payload = unpacked
+                    self._apply_frame(cid, payload)
+                    del buf[:20]
+                    continue
+                del buf[:1]
+                continue
+
+            if len(buf) >= 1 and buf[0] == ord("t"):
+                cr = buf.find(b"\r")
+                lf = buf.find(b"\n")
+                if cr < 0 and lf < 0:
+                    break
+                idx = cr if cr >= 0 and (lf < 0 or cr < lf) else lf
+                line = bytes(buf[:idx])
+                del buf[: idx + 1]
+                if buf and buf[0] in (0x0A, 0x0D):
+                    del buf[:1]
                 parsed = can_bms.parse_slcan_line(line)
                 if parsed:
                     cid, payload = parsed
                     self._apply_frame(cid, payload)
-            if len(self._rx_buffer) > 4096:
-                del self._rx_buffer[: len(self._rx_buffer) - 2048]
-            return
-
-        while len(self._rx_buffer) >= can_bms.FRAME_SIZE:
-            frame = bytes(self._rx_buffer[: can_bms.FRAME_SIZE])
-            del self._rx_buffer[: can_bms.FRAME_SIZE]
-            unpacked = can_bms.unpack_frame(frame)
-            if not unpacked:
                 continue
-            cid, payload = unpacked
-            self._apply_frame(cid, payload)
+
+            if len(buf) >= 2:
+                cid = struct.unpack(">H", buf[0:2])[0]
+                if 0x0180 <= cid <= 0x01FF:
+                    if len(buf) < can_bms.LEGACY_FRAME_SIZE:
+                        break
+                    unpacked = can_bms.unpack_legacy_frame(
+                        bytes(buf[: can_bms.LEGACY_FRAME_SIZE])
+                    )
+                    if unpacked:
+                        cid2, payload = unpacked
+                        self._apply_frame(cid2, payload)
+                        del buf[: can_bms.LEGACY_FRAME_SIZE]
+                        continue
+
+            if len(buf) < 1:
+                break
+            del buf[:1]
+
+        if len(self._rx_buffer) > 8192:
+            del self._rx_buffer[: len(self._rx_buffer) - 4096]
 
     def update_data(self):
         if not self.is_connected:
@@ -367,22 +436,32 @@ class BMSConnection(QObject):
         ncells = self.num_cells_top_bms if self.num_cells_top_bms > 0 else 16
         cells = [self.master_cell_voltages[i] for i in range(min(ncells, 16))]
 
-        configured_slave_ids = {self.get_slave_device_id(i) for i in range(1, self.num_slaves + 1)}
+        if self.num_slaves > 0:
+            allowed_slave_ids = {
+                self.get_slave_device_id(i) for i in range(1, self.num_slaves + 1)
+            }
+        else:
+            allowed_slave_ids = None
+
+        def _slave_entry(v: Dict) -> Dict:
+            return {
+                "voltages": v["voltages"].copy(),
+                "temperatures": v["temperatures"].copy(),
+                "die_temps": v.get("die_temps", [0.0, 0.0]).copy(),
+            }
+
+        slave_payload: Dict[int, Dict] = {}
+        for k, v in self.slave_data.items():
+            if allowed_slave_ids is None or k in allowed_slave_ids:
+                slave_payload[k] = _slave_entry(v)
+
         data = {
             "pack_voltage": self.pack_voltage,
             "pack_current": self.pack_current,
             "master_cell_voltages": cells,
             "master_temperatures": list(self.master_temperatures[:4]),
             "master_die_temps": list(self.master_die_temps),
-            "slave_data": {
-                k: {
-                    "voltages": v["voltages"].copy(),
-                    "temperatures": v["temperatures"].copy(),
-                    "die_temps": v.get("die_temps", [0.0, 0.0]).copy(),
-                }
-                for k, v in self.slave_data.items()
-                if k in configured_slave_ids
-            },
+            "slave_data": slave_payload,
             "soc": self._soc,
             "soh": self._soh,
         }
@@ -399,7 +478,7 @@ class BMSConnection(QObject):
                     self.disconnect()
                     return
 
-        self.data_received.emit(data)
+        self.data_received.emit(dict(data))
 
     def set_update_frequency(self, frequency: float):
         if frequency == 0.5:
